@@ -1,0 +1,86 @@
+/// Property tests and a model check for the policy `main` uses.
+namespace blef.policy
+
+fn prob(mut t: std.Tape) -> Prob {
+    let x = t.pick(1001).to_f64() / 1000.0
+    Prob(x)
+}
+
+test "bad numbers are not probabilities" {
+    assert Prob.check(0.0 - 0.1).is_none()
+    assert Prob.check(1.1).is_none()
+    let zero: f64 = 0.0
+    assert Prob.check(zero / zero).is_none()
+}
+
+test "more risk never gets a softer answer" (seed: u64, mut t: std.Tape) {
+    let a = Risk { destructive: prob(mut t), leaks: prob(mut t) }
+    let b = Risk { destructive: prob(mut t), leaks: prob(mut t) }
+    if a.destructive <= b.destructive && a.leaks <= b.leaks && event_of(.Some(a)) == .HighRisk {
+        assert event_of(.Some(b)) == .HighRisk
+    }
+}
+
+test "one risky answer is enough to ask" (seed: u64, mut t: std.Tape) {
+    assert event_of(.Some(Risk { destructive: Prob(0.9), leaks: prob(mut t) })) == .HighRisk
+    assert event_of(.Some(Risk { destructive: prob(mut t), leaks: Prob(0.9) })) == .HighRisk
+}
+
+/// Where a command is, plus what has happened to it on the way.
+@derive(Copy, std.Eq, std.Hash)
+struct Trip { rule: Rule, stage: Stage, low: bool, yes: bool }
+
+/// `careless: true` is a broken policy that runs a command when Clef doesn't answer.
+@derive(Copy)
+struct Flow { careless: bool }
+
+impl verify.Model<Trip, Event> for Flow {
+    fn init(_m: Self, mut out: Vec<Trip>) {
+        let rules: Vec<Rule> = [.Safe, .Unsure, .Block]
+        for r in rules { out.push(Trip { rule: r, stage: start(r), low: false, yes: false }) }
+    }
+
+    fn actions(_m: Self, _s: Trip, mut out: Vec<Event>) {
+        let all_events: Vec<Event> = [.LowRisk, .HighRisk, .NoAnswer, .Yes, .No]
+        for e in all_events { out.push(e) }
+    }
+
+    fn step(m: Self, s: Trip, e: Event) -> Option<Trip> {
+        let to = if m.careless && s.stage == .Judge && e == .NoAnswer { Option.Some(Stage.Run) } else { next(s.stage, e) }
+        match to {
+            .Some(stage) => .Some(Trip { rule: s.rule, stage, low: s.low || e == .LowRisk, yes: s.yes || e == .Yes }),
+            .None => .None,
+        }
+    }
+
+    fn check(_m: Self, s: Trip, mut broken: Vec<verify.FailureId>) {
+        if s.stage == .Run {
+            if s.rule == .Block {
+                broken.push(verify.FailureId.invariant("blocked", verify.FailureKind.Custom("a blocked command ran")))
+            }
+            if s.rule != .Safe && !s.low && !s.yes {
+                broken.push(verify.FailureId.invariant("unapproved", verify.FailureKind.Custom("ran with no approval")))
+            }
+        }
+    }
+}
+
+impl verify.Named<Event> for Flow {
+    fn action_name(_m: Self, e: Event) -> str { "$e" }
+}
+
+test "nothing runs without a rule, Clef or a person approving it" {
+    let spec = verify.spec<Flow, Trip, Event>(Flow { careless: false })
+    assert spec.try_explore(.{ name: "blef" }).verdict is verify.Proof.Proved { .. }
+}
+
+test "the checker catches a policy that trusts silence" {
+    let spec = verify.spec<Flow, Trip, Event>(Flow { careless: true })
+    assert spec.try_explore(.{ name: "blef" }).verdict is verify.Proof.Violated { .. }
+}
+
+test "what is reported is what was decided on" {
+    let none = Prob(0.0)
+    assert event_of(.Some(Risk { destructive: Prob(0.194), leaks: none })) == .LowRisk
+    assert percent(0.196) == ask_at() && event_of(.Some(Risk { destructive: Prob(0.196), leaks: none })) == .HighRisk
+}

@@ -1,0 +1,37 @@
+namespace blef.clef
+
+fn reply(d: str, l: str) -> str {
+    r#"{"model":"clef-flash","answers":{"destructive":{"type":"noul","noul":D},"leaks":{"type":"noul","noul":L}},"usage":{"input_tokens":9,"output_tokens":0}}"#.replace("D}", "$d}").replace("L}", "$l}")
+}
+
+test "reads a reply, bare or wrapped" {
+    let r = parse(reply("0.75", "0.25"))?
+    assert r.destructive == 0.75 && r.leaks == 0.25
+    let w = parse("{\"success\":true,\"result\":${reply("0.75", "0.25")}}")?
+    assert w == r
+}
+
+test "a broken reply is no answer" {
+    let bad: Vec<str> = ["", "{}", "not json", "{\"answers\":{}}"]
+    for b in bad { assert (try parse(b)).is_err() }
+    assert (try parse(reply("7", "0"))).is_err()
+    assert (try parse(reply("0", "-1"))).is_err()
+    assert (try parse(reply("null", "0"))).is_err()
+}
+
+test "quotes in a command survive the request" {
+    let c = std.json.Cursor.new(std.bytes.of_str(request("echo \"hi\\n\" 'x'")))
+    assert c.field("state")?.field("shell_command")?.as_str()? == "echo \"hi\\n\" 'x'"
+}
+
+test "ids that could change the URL or config are refused" {
+    assert plain("abc_DEF-123")
+    assert !plain("abc/../x")
+    assert !plain("abc\"\nurl = \"http://evil")
+}
+
+test "no credentials means no answer" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, Clef.Live } {
+        assert (try Clef.judge("rm x")).is_err()
+    }
+}

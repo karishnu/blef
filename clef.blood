@@ -1,0 +1,107 @@
+/// Asking Clef about a command.
+namespace blef.clef
+
+/// Why there was no usable answer.
+pub struct NoAnswer { why: str }
+
+pub service Clef {
+    fn judge(command: str) -> blef.policy.Risk fails { NoAnswer }
+}
+
+/// For tests: always gives the same answer.
+pub layer Clef.Fixed(risk: blef.policy.Risk): Clef {
+    fn judge(_command: str) -> blef.policy.Risk { risk }
+}
+
+/// For tests: Clef is down.
+pub layer Clef.Down: Clef {
+    fn judge(_command: str) -> blef.policy.Risk fails { NoAnswer } { fail NoAnswer { why: "Clef is down" } }
+}
+
+/// The real thing: Clef-flash on Workers AI, called through `curl`.
+/// curl does the TLS, because Blood's own TLS is unaudited.
+pub layer Clef.Live: Clef needs { std.sys.Env, std.sys.Process } {
+    fn judge(command: str) -> blef.policy.Risk fails { NoAnswer } {
+        let account = credential("CLOUDFLARE_ACCOUNT_ID", "account-id")
+        let token = credential("CLOUDFLARE_API_TOKEN", "api-token")
+        if account.is_empty() || token.is_empty() {
+            fail NoAnswer { why: "no Cloudflare credentials, run blef --setup" }
+        }
+        if !plain(account) || !plain(token) { fail NoAnswer { why: "the Cloudflare account ID or token has unexpected characters" } }
+        let reply = post(curl_config(account, token, request(command))) catch {
+            std.sys.IoError { .. } => { fail NoAnswer { why: "could not run curl" } }
+        }
+        if !(reply.status is .Code(0)) { fail NoAnswer { why: "the request to Clef failed: ${reply.stderr.trim()}" } }
+        parse(reply.stdout)?
+    }
+}
+
+/// The environment variable if it is set, otherwise the macOS Keychain item `blef`. Empty if neither.
+fn credential(variable: str, item: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var(variable) is .Some(v) { return v.clone() }
+    let args: Vec<str> = ["find-generic-password", "-s", "blef", "-a", item.clone(), "-w"]
+    let cmd = std.sys.Command { args: move args, timeout_ns: 5000000000, ..std.sys.command("/usr/bin/security") }
+    try { std.sys.Process.run(cmd)?.stdout.trim() } catch {
+        std.sys.IoError { .. } => "",
+        std.sys.Nonzero { .. } => "",
+    }
+}
+
+/// Only characters that are safe in a URL and in curl's config format.
+pub fn plain(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn request(command: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"model":"clef-flash","state":{"shell_command":"#)
+    std.json.push_str(mut out, command)
+    out.push_str(r#"},"questions":{"destructive":{"type":"noul","instructions":"Could running this shell command delete, overwrite or change something in a way that is hard to undo?"},"leaks":{"type":"noul","instructions":"Could running this shell command reveal secrets or send local data to another machine?"}}}"#)
+    out.to_str() ?? ""
+}
+
+/// curl reads this from stdin, so the token never shows up in `ps`.
+pub fn curl_config(account: str, token: str, body: str) -> str {
+    let data = body.replace("\\", "\\\\").replace("\"", "\\\"")
+    let out = ""
+    out.push("url = \"https://api.cloudflare.com/client/v4/accounts/$account/ai/run/@cf/cloudflare/clef-flash\"\n")
+    out.push("header = \"Authorization: Bearer $token\"\n")
+    out.push("header = \"Content-Type: application/json\"\n")
+    out.push("data-raw = \"$data\"\n")
+    out
+}
+
+/// Drops SSL_CERT_FILE so curl uses the system's certificates. They are still verified.
+fn post(config: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-u", "SSL_CERT_FILE", "curl", "-q", "-sS", "--fail", "--proto", "=https", "--max-time", "5", "-K", "-"]
+    let cmd = std.sys.Command { args: move args, timeout_ns: 7000000000, ..std.sys.command("/usr/bin/env") }
+    let child = std.sys.spawn_stdin(cmd)?
+    let sent = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(config))
+    if sent is .Err(e) {
+        let why = e.clone()
+        std.sys.PipeChild.abort(move child)
+        fail why
+    }
+    std.sys.PipeChild.close(move child)?
+}
+
+/// Reads the two answers. Anything missing or out of range is no answer at all.
+pub fn parse(text: str) -> blef.policy.Risk fails { NoAnswer } {
+    let raw = try { read(text)? } catch { std.json.Bad { .. } => { fail NoAnswer { why: "Clef's reply was not in the expected form" } } }
+    let .Some(destructive) = blef.policy.Prob.check(raw.0) else { fail NoAnswer { why: "Clef's reply was out of range" } }
+    let .Some(leaks) = blef.policy.Prob.check(raw.1) else { fail NoAnswer { why: "Clef's reply was out of range" } }
+    blef.policy.Risk { destructive, leaks }
+}
+
+/// The REST API may wrap the answer in `result`, so both shapes are accepted.
+fn read(text: str) -> (f64, f64) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let top = root.opt_field("result")? ?? root
+    let answers = top.field("answers")?
+    (answers.field("destructive")?.field("noul")?.as_f64()?, answers.field("leaks")?.field("noul")?.as_f64()?)
+}

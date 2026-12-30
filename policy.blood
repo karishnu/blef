@@ -1,0 +1,64 @@
+/// What blef does with a command. Pure code: no files, network or terminal.
+///
+/// `main` drives `start` and `next`, and `policy_tests.blood` checks every path
+/// through the same two functions.
+namespace blef.policy
+
+/// A probability. Anything else (NaN, -1, 7) cannot be one.
+pub type Prob = f64 where self >= 0.0 && self <= 1.0
+
+/// Clef's answers about one command.
+@derive(Copy, std.Eq, std.Show)
+pub struct Risk { destructive: Prob, leaks: Prob }
+
+/// What the fixed rules say, before anyone asks Clef.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Rule { Safe, Unsure, Block }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Stage { Judge, Confirm, Run, Refuse }
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Event { LowRisk, HighRisk, NoAnswer, Yes, No }
+
+/// At this percentage or above, on any question, a command needs a person.
+/// It is a cautious guess, not a measured value: tune it on your own commands.
+pub fn ask_at() -> u64 { 20 }
+
+/// Whole percent, rounded. Decisions use this too, so what blef reports is
+/// exactly what it decided on.
+pub fn percent(p: f64) -> u64 { (p * 100.0 + 0.5).to_u64() }
+
+pub fn worst(r: Risk) -> u64 {
+    let d = percent(r.destructive)
+    let l = percent(r.leaks)
+    if d > l { d } else { l }
+}
+
+/// No answer is its own event, so a failure can never look like low risk.
+pub fn event_of(answer: Option<Risk>) -> Event {
+    match answer {
+        .Some(r) => if worst(r) < ask_at() { .LowRisk } else { .HighRisk },
+        .None => .NoAnswer,
+    }
+}
+
+pub fn start(rule: Rule) -> Stage {
+    match rule {
+        .Safe => .Run,
+        .Unsure => .Judge,
+        .Block => .Refuse,
+    }
+}
+
+/// `.None` means the event makes no sense in that stage.
+pub fn next(stage: Stage, event: Event) -> Option<Stage> {
+    match (stage, event) {
+        (.Judge, .LowRisk) => .Some(.Run),
+        (.Judge, .HighRisk) => .Some(.Confirm),
+        (.Judge, .NoAnswer) => .Some(.Confirm),
+        (.Confirm, .Yes) => .Some(.Run),
+        (.Confirm, .No) => .Some(.Refuse),
+        _ => .None,
+    }
+}

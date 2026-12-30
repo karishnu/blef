@@ -1,0 +1,117 @@
+/// The whole flow with a fake Clef and a fake runner. Exit 42 means "it ran".
+namespace blef
+
+layer Runner.Fake: Runner {
+    fn run(_argv: Vec<str>) -> u8 { 42 }
+}
+
+/// Never starts anything, like a missing program.
+layer Runner.Missing: Runner {
+    fn run(_argv: Vec<str>) -> u8 fails { CannotRun } { fail CannotRun { code: .NotFound } }
+}
+
+fn live() -> Options { Options { dry: false, rules_only: false } }
+fn dry() -> Options { Options { dry: true, rules_only: false } }
+
+fn risk(p: f64) -> blef.policy.Risk { blef.policy.Risk { destructive: blef.policy.Prob(p), leaks: blef.policy.Prob(0.0) } }
+
+test "safe commands run even when Clef is down" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Down, Runner.Fake } {
+        assert guard(["cat", "notes.txt"], "/Users/ada", live()) == 42
+    }
+}
+
+test "low risk runs, and stdout is left to the command" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.05)), Runner.Fake } {
+        assert guard(["make"], "/Users/ada", live()) == 42
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "run 0\n"
+    }
+}
+
+test "high risk without a terminal does not run" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.95)), Runner.Fake } {
+        assert guard(["make"], "/Users/ada", live()) == 10
+        assert std.sys.Stdio.Capture.stderr_text()? == "ask 10\n"
+    }
+}
+
+test "no answer from Clef does not run the command" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Down, Runner.Fake } {
+        assert guard(["make"], "/Users/ada", live()) == 13
+    }
+}
+
+test "blocked stays blocked even if Clef says it is fine" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.0)), Runner.Fake } {
+        assert guard(["rm", "-rf", "/"], "/Users/ada", live()) == 20
+        assert std.sys.Stdio.Capture.stderr_text()? == "block 20\n"
+    }
+}
+
+test "a person's yes runs it, and anything else does not" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.95)), Runner.Fake } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert guard(["make"], "/Users/ada", live()) == 42
+        assert std.sys.Stdio.Capture.stderr_text()? == "ask 10\nrun it? [y/N] run 0\n"
+        assert guard(["make"], "/Users/ada", live()) == 10
+    }
+}
+
+test "a dry run prints one line, runs nothing and never prompts" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.95)), Runner.Fake } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert guard(["cat", "x"], "/Users/ada", dry()) == 0
+        assert guard(["make"], "/Users/ada", dry()) == 10
+        assert guard(["rm", "-rf", "/"], "/Users/ada", dry()) == 20
+        assert std.sys.Stdio.Capture.stdout_text()? == "run 0\nask 10\nblock 20\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdin_left() == 2
+    }
+}
+
+test "rules only never uses Clef's answer" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.0)), Runner.Fake } {
+        let o = Options { dry: true, rules_only: true }
+        assert guard(["make"], "/Users/ada", o) == 14
+        assert guard(["cat", ".env"], "/Users/ada", o) == 15
+        assert guard(["sh", "-c", "ls"], "/Users/ada", o) == 16
+    }
+}
+
+test "a command that cannot start adds an error line" {
+    provide { std.sys.Stdio.Capture, blef.clef.Clef.Fixed(risk(0.0)), Runner.Missing } {
+        assert guard(["nope"], "/Users/ada", live()) == 127
+        assert std.sys.Stdio.Capture.stderr_text()? == "run 0\nerror 127\n"
+    }
+}
+
+test "blef's options stop where the command starts" {
+    let (o, command) = parse_args(["--rules-only", "-n", "git", "-n"])
+    assert o.dry && o.rules_only
+    assert command == .Some(["git", "-n"])
+    let (_, after) = parse_args(["--", "-odd"])
+    assert after == .Some(["-odd"])
+    let (_, unknown) = parse_args(["--json", "ls"])
+    assert unknown.is_none()
+}
+
+/// Runs only the two exact commands setup needs.
+layer Runner.Keychain: Runner {
+    fn run(argv: Vec<str>) -> u8 {
+        let line = std.text.join(argv, " ")
+        let start = "/usr/bin/security add-generic-password -U -s blef -a"
+        if line == "$start account-id -w" || line == "$start api-token -w" { 0 } else { 1 }
+    }
+}
+
+test "setup saves both values without passing them as arguments" {
+    provide { std.sys.Stdio.Capture, Runner.Keychain } { assert setup() == 0 }
+}
+
+test "setup stops at the first problem" {
+    provide { std.sys.Stdio.Capture, Runner.Fake } { assert setup() == 42 }
+    provide { std.sys.Stdio.Capture, Runner.Missing } { assert setup() == 126 }
+}

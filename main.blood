@@ -1,0 +1,170 @@
+/// blef: checks a command with fixed rules and Clef, then runs it, asks you, or refuses.
+///
+///     blef cat notes.txt
+///     blef -n git push --force     (say what would happen, run nothing)
+namespace blef
+
+/// The command never started.
+pub struct CannotRun { code: blef.report.Code }
+
+/// Runs the real command.
+pub service Runner {
+    fn run(argv: Vec<str>) -> u8 fails { CannotRun }
+}
+
+/// The command shares blef's terminal, input and output.
+pub layer Runner.Live: Runner needs { std.sys.Process } {
+    fn run(argv: Vec<str>) -> u8 fails { CannotRun } {
+        let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+        try {
+            let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+            match std.sys.IoChild.wait(move child)? {
+                .Code(code) => code,
+                .Signal(number) => 128 + number,
+                .Unknown => 1,
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                fail CannotRun { code: if kind is .NotFound { .NotFound } else { .CannotRun } }
+            },
+        }
+    }
+}
+
+/// Asks the person at the terminal. No terminal means no.
+fn confirmed() -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return false }
+    let _ = std.sys.Stdio.write_err_bytes(std.bytes.of_str("run it? [y/N] ")) catch { std.sys.IoError { .. } => () }
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut line) ?? 0
+    let answer = std.text.ascii_lower_str((line.to_str() ?? "").trim())
+    answer == "y" || answer == "yes"
+}
+
+/// How blef was asked to behave.
+@derive(Copy)
+pub struct Options {
+    /// `-n`: decide, but run nothing and never prompt.
+    dry: bool,
+    /// `--rules-only`: don't ask Clef. Same command, same answer, every time.
+    rules_only: bool,
+}
+
+/// Prints the line and returns its number. With `-n` nothing else uses stdout, so it
+/// goes there. Otherwise stdout belongs to the command, so it goes to stderr.
+fn say(code: blef.report.Code, dry: bool) -> u8 needs { std.sys.Stdio } {
+    let line = std.bytes.of_str(blef.report.line(code))
+    let _ = (if dry { try std.sys.Stdio.write_out(line) } else { try std.sys.Stdio.write_err_bytes(line) })
+    blef.report.number(code)
+}
+
+/// Decides, prints the decision, then runs `argv` if allowed.
+/// Returns the command's own exit code, or blef's number if it didn't run.
+pub fn guard(argv: Vec<str>, home: str, options: Options) -> u8 needs { blef.clef.Clef, Runner, std.sys.Stdio } {
+    let verdict = blef.rules.judge(argv, home)
+    let code = verdict.code
+    let stage = blef.policy.start(verdict.rule)
+
+    if stage == .Judge {
+        let risk: Option<blef.policy.Risk> = .None
+        if !options.rules_only {
+            risk = try { .Some(blef.clef.Clef.judge(blef.rules.redact(argv))?) } catch { blef.clef.NoAnswer { .. } => .None }
+            code = blef.report.clef_code(risk)
+        }
+        stage = blef.policy.next(stage, blef.policy.event_of(risk)) ?? .Refuse
+    }
+
+    let number = say(code, options.dry)
+    if options.dry { return number }
+
+    if stage == .Confirm {
+        stage = blef.policy.next(stage, if confirmed() { .Yes } else { .No }) ?? .Refuse
+        if stage == .Run { say(.Allowed, false) }
+    }
+    if stage != .Run { return number }
+    try { Runner.run(argv)? } catch { CannotRun { code: failed } => say(failed, false) }
+}
+
+fn help() -> str {
+    "usage: blef [-n] [--rules-only] [--] COMMAND [ARGS...]
+  -n            decide, but run nothing
+  --rules-only  use only the fixed rules, without asking Clef
+  blef --setup    save your own Cloudflare account ID and API token (macOS)
+  blef --version  print the version
+
+Anywhere else, or instead, set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.
+
+blef prints its decision and a number:
+  run 0      allowed
+  ask 10     may be hard to undo
+  ask 11     may leak data
+  ask 12     may be hard to undo and may leak data
+  ask 13     no answer from Clef
+  ask 14     not known to be read-only (--rules-only)
+  ask 15     may touch secrets (--rules-only)
+  ask 16     runs a shell script (--rules-only)
+  block 20   would wipe a disk, a device or your home folder
+  error 2    blef was called incorrectly
+  error 3    an argument is not valid UTF-8
+  error 126  the command could not be started
+  error 127  the command was not found
+"
+}
+
+/// Saves the person's own credentials in the macOS Keychain. `security` asks for each
+/// value itself, so they never pass through blef or show up in `ps`.
+pub fn setup() -> u8 needs { Runner, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blef needs your own Cloudflare account ID and API token.\nGet both at https://dash.cloudflare.com/?to=/:account/ai/workers-ai under \"Use REST API\".\nThey go in your macOS Keychain. Nothing shows while you paste, and each is asked for twice.")
+    let items: Vec<(str, str)> = [("account-id", "Account ID"), ("api-token", "API token")]
+    for (item, label) in items {
+        std.sys.Stdio.eprintln("\n$label")
+        let code = try { Runner.run(["/usr/bin/security", "add-generic-password", "-U", "-s", "blef", "-a", item.clone(), "-w"])? } catch {
+            CannotRun { .. } => {
+                std.sys.Stdio.eprintln("No macOS Keychain here. Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN instead.")
+                126
+            },
+        }
+        if code != 0 { return code }
+    }
+    std.sys.Stdio.eprintln("\nSaved. Try: blef -n git push --force")
+    0
+}
+
+/// Splits blef's own options from the command. `.None` if an option is unknown.
+pub fn parse_args(args: Vec<str>) -> (Options, Option<Vec<str>>) {
+    let options = Options { dry: false, rules_only: false }
+    let at: u64 = 0
+    while at < args.len() && args[at].starts_with("-") {
+        let a = args[at].clone()
+        at += 1
+        match a {
+            "-n" => { options.dry = true }
+            "--rules-only" => { options.rules_only = true }
+            "--" => { break }
+            _ => { return (options, .None) }
+        }
+    }
+    (options, .Some(args.slice(at, args.len())))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, blef.clef.Clef.Live, Runner.Live } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(help()))
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--version" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("blef 0.1.0\n"))
+            return 0
+        }
+        if args.len() == 1 && args[0] == "--setup" { return setup() }
+        let (options, command) = parse_args(args)
+        let argv = command ?? []
+        if argv.is_empty() { return say(.Usage, options.dry) }
+        for a in argv {
+            if a.contains("\u{FFFD}") { return say(.BadArgument, options.dry) }
+        }
+        guard(argv, std.sys.Env.var("HOME") ?? "", options)
+    }
+}

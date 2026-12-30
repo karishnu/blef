@@ -1,0 +1,48 @@
+/// What blef prints: one line, the decision and a number, like `ask 10`.
+/// The number is also blef's exit code whenever the command doesn't run.
+namespace blef.report
+
+/// Why blef decided what it did. Numbers are never reused or changed.
+@derive(Copy, std.Eq, std.Show)
+pub enum Code {
+    Allowed, Usage, BadArgument,
+    HardToUndo, MayLeak, UndoAndLeak, NoClef, NotReadOnly, Secrets, Script,
+    Disaster, CannotRun, NotFound,
+}
+
+pub fn number(c: Code) -> u8 {
+    match c {
+        .Allowed => 0,
+        .Usage => 2,
+        .BadArgument => 3,
+        .HardToUndo => 10,
+        .MayLeak => 11,
+        .UndoAndLeak => 12,
+        .NoClef => 13,
+        .NotReadOnly => 14,
+        .Secrets => 15,
+        .Script => 16,
+        .Disaster => 20,
+        .CannotRun => 126,
+        .NotFound => 127,
+    }
+}
+
+pub fn decision(c: Code) -> str {
+    match c {
+        .Allowed => "run",
+        .Disaster => "block",
+        .Usage | .BadArgument | .CannotRun | .NotFound => "error",
+        _ => "ask",
+    }
+}
+
+pub fn line(c: Code) -> str { "${decision(c)} ${number(c)}\n" }
+
+/// Why Clef's answer led to its decision.
+pub fn clef_code(risk: Option<blef.policy.Risk>) -> Code {
+    let .Some(r) = risk else { return .NoClef }
+    let undo = blef.policy.percent(r.destructive) >= blef.policy.ask_at()
+    let leak = blef.policy.percent(r.leaks) >= blef.policy.ask_at()
+    if undo && leak { .UndoAndLeak } else if undo { .HardToUndo } else if leak { .MayLeak } else { .Allowed }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "blef"
+    version: "0.1.0"
+    entry: "blef.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,44 @@
+namespace blef.rules
+
+fn rule_of(line: str) -> blef.policy.Rule { judge(words(line), "/Users/ada").rule }
+
+test "reading is safe" {
+    assert rule_of("cat notes.txt") == .Safe
+    assert rule_of("ls -la src") == .Safe
+}
+
+test "reading secrets is not automatically safe" {
+    assert rule_of("cat .env") == .Unsure
+    assert rule_of("cat /Users/ada/.ssh/id_rsa") == .Unsure
+}
+
+test "a local file named like a safe program is not trusted" {
+    assert rule_of("./cat notes.txt") == .Unsure
+}
+
+test "anything unknown is unsure" {
+    assert rule_of("rm -rf build") == .Unsure
+    assert rule_of("git push --force") == .Unsure
+    assert rule_of("find . -delete") == .Unsure
+}
+
+test "disasters are blocked" {
+    assert rule_of("rm -rf /") == .Block
+    assert rule_of("sudo rm -r -f /*") == .Block
+    assert rule_of("/bin/rm -fr /Users/ada") == .Block
+    assert rule_of("dd if=/dev/zero of=/dev/disk0") == .Block
+    assert rule_of("mkfs.ext4 /dev/sda1") == .Block
+}
+
+test "disasters inside a shell script are blocked" {
+    assert judge(["sh", "-c", "echo hi && rm -rf ~"], "/Users/ada").rule == .Block
+    assert judge(["bash", "-c", "ls | wc -l"], "/Users/ada").rule == .Unsure
+}
+
+test "easy secrets are redacted" {
+    assert redact(["deploy", "--token", "abc123", "--env", "prod"]) == "deploy --token [redacted] --env prod"
+    assert redact(["env", "API_TOKEN=abc123", "run"]) == "env API_TOKEN=[redacted] run"
+    assert redact(["curl", "-H", "Authorization: Bearer abc123", "x.com"]) == "curl -H Authorization: [redacted] [redacted] x.com"
+        || !redact(["curl", "-H", "Authorization: Bearer abc123", "x.com"]).contains("abc123")
+    assert !redact(["git", "clone", "https://me:hunter2@host/x"]).contains("hunter2")
+}

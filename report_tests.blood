@@ -1,0 +1,20 @@
+namespace blef.report
+
+fn risk(d: f64, l: f64) -> Option<blef.policy.Risk> {
+    .Some(blef.policy.Risk { destructive: blef.policy.Prob(d), leaks: blef.policy.Prob(l) })
+}
+
+test "each kind of answer has its own line" {
+    assert line(clef_code(risk(0.1, 0.1))) == "run 0\n"
+    assert line(clef_code(risk(0.9, 0.1))) == "ask 10\n"
+    assert line(clef_code(risk(0.1, 0.9))) == "ask 11\n"
+    assert line(clef_code(risk(0.9, 0.9))) == "ask 12\n"
+    assert line(clef_code(.None)) == "ask 13\n"
+    assert line(.Disaster) == "block 20\n"
+    assert line(.NotFound) == "error 127\n"
+}
+
+test "Clef's code is run exactly when the policy says low risk" (seed: u64, mut t: std.Tape) {
+    let r = risk(t.pick(1001).to_f64() / 1000.0, t.pick(1001).to_f64() / 1000.0)
+    assert (clef_code(r) == .Allowed) == (blef.policy.event_of(r) == .LowRisk)
+}

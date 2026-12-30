@@ -1,0 +1,129 @@
+/// Fixed rules, checked before Clef, and redaction of what Clef gets to see.
+namespace blef.rules
+
+pub struct Verdict { rule: blef.policy.Rule, code: blef.report.Code }
+
+/// Programs that only read, whatever their arguments.
+/// `find`, `sort`, `env` and `rg` are left out: they can delete, write or run things.
+fn only_reads(program: str) -> bool {
+    match program {
+        "cat" | "ls" | "pwd" | "head" | "tail" | "wc" | "echo" | "grep" | "stat" | "du" | "df" | "whoami" | "uname" | "true" => true,
+        _ => false,
+    }
+}
+
+/// Paths and names that often hold secrets.
+fn sensitive(arg: str) -> bool {
+    let a = std.text.ascii_lower_str(arg)
+    a.contains(".ssh") || a.contains(".aws") || a.contains(".env") || a.contains(".netrc") || a.contains(".pem")
+        || a.contains("id_rsa") || a.contains("id_ed25519") || a.contains("credential") || a.contains("secret")
+        || a.contains("token") || a.contains("password") || a.contains(".gnupg") || a.contains("keychain")
+}
+
+fn base_name(program: str) -> str {
+    let parts = program.split("/")
+    parts.get_cloned(parts.len() - 1) ?? ""
+}
+
+/// Root, home, or everything in them.
+fn is_whole_disk(arg: str) -> bool {
+    match arg {
+        "/" | "/*" | "/." | "//" | "~" | "~/" | "~/*" | "$$HOME" | "$$HOME/" | "$$HOME/*" | "\"$$HOME\"" => true,
+        _ => false,
+    }
+}
+
+fn is_home(arg: str, home: str) -> bool {
+    !home.is_empty() && (arg == home || arg == "$home/" || arg == "$home/*")
+}
+
+/// Must this command never run? It would wipe a disk, a device or your home folder.
+fn never(argv: Vec<str>, home: str) -> bool {
+    let at: u64 = 0
+    while at < argv.len() && (argv[at] == "sudo" || argv[at] == "command" || argv[at] == "exec") { at += 1 }
+    if at >= argv.len() { return false }
+    let program = base_name(argv[at])
+
+    if program.starts_with("mkfs") { return true }
+    let recursive = false
+    let whole = false
+    for i in at + 1..argv.len() {
+        let a = argv[i].clone()
+        if a == "--recursive" || (a.starts_with("-") && !a.starts_with("--") && (a.contains("r") || a.contains("R"))) { recursive = true }
+        if is_whole_disk(a) || is_home(a, home) { whole = true }
+        if program == "dd" && a.starts_with("of=/dev/") && a != "of=/dev/null" { return true }
+    }
+    program == "rm" && recursive && whole
+}
+
+fn is_shell(program: str) -> bool {
+    match base_name(program) { "sh" | "bash" | "zsh" | "dash" => true, _ => false }
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// Judges `argv`, the command exactly as it will run.
+pub fn judge(argv: Vec<str>, home: str) -> Verdict {
+    if never(argv, home) { return Verdict { rule: .Block, code: .Disaster } }
+
+    if is_shell(argv[0]) {
+        for i in 1..argv.len() {
+            let script = argv[i].replace(";", "\n").replace("|", "\n").replace("&", "\n")
+            for line in script.lines() {
+                if never(words(line), home) { return Verdict { rule: .Block, code: .Disaster } }
+            }
+        }
+        return Verdict { rule: .Unsure, code: .Script }
+    }
+
+    for a in argv {
+        if sensitive(a) { return Verdict { rule: .Unsure, code: .Secrets } }
+    }
+    if only_reads(argv[0]) { return Verdict { rule: .Safe, code: .Allowed } }
+    Verdict { rule: .Unsure, code: .NotReadOnly }
+}
+
+fn secret_name(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n.contains("token") || n.contains("secret") || n.contains("password") || n.contains("passwd") || n.contains("api_key")
+        || n.contains("api-key") || n.contains("apikey") || n.contains("authorization") || n.contains("access_key")
+}
+
+fn secret_value(w: str) -> bool {
+    w.contains("ghp_") || w.contains("github_pat_") || w.contains("glpat-") || w.contains("sk-") || w.contains("AKIA")
+        || w.contains("xoxb-") || w.contains("PRIVATE KEY") || (w.contains("://") && w.contains("@"))
+}
+
+/// The command as Clef sees it: secrets that are easy to spot are removed.
+/// This is best effort. It cannot recognise every secret.
+pub fn redact(argv: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let hide_next = false
+    for w in words(std.text.join(argv, " ")) {
+        let lower = std.text.ascii_lower_str(w)
+        if lower.contains("bearer") || lower.contains("basic") {
+            out.push(w.clone())
+            hide_next = true
+        } else if hide_next || secret_value(w) {
+            out.push("[redacted]")
+            hide_next = false
+        } else if secret_name(w) {
+            if w.contains("=") {
+                let parts = w.split("=")
+                out.push("${parts[0]}=[redacted]")
+            } else {
+                out.push(w.clone())
+                hide_next = w.starts_with("-") || w.contains(":")
+            }
+        } else {
+            out.push(w.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
