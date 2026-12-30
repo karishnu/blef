@@ -41,6 +41,15 @@ One line: the decision and a number.
 
 Agents and harnesses should call `blef -n COMMAND`, ask a person on any `ask`, then run the command directly once it is approved.
 
+## Teach your agent to use it
+
+[`skills/blef/SKILL.md`](skills/blef/SKILL.md) tells a coding agent when to check a command and what to do with each answer. For Claude Code:
+
+    mkdir -p ~/.claude/skills/blef
+    curl -fsSL https://raw.githubusercontent.com/karishnu/blef/main/skills/blef/SKILL.md -o ~/.claude/skills/blef/SKILL.md
+
+A skill is guidance, not enforcement: the agent can still forget to check.
+
 ## Install
 
 On a Mac (macOS 15 or later, Apple silicon or Intel):
@@ -76,3 +85,7 @@ With [Blood](https://blood-lang.org) 0.0.26:
     blood test
 
 `policy_tests.blood` model-checks the same functions `main.blood` uses. In every reachable state, a command only runs if a rule, Clef or a person approved it. That covers the decision flow, not whether the rules or Clef judge a command correctly.
+
+## Licence
+
+[MIT](LICENSE)
